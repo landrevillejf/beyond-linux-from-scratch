@@ -7848,9 +7848,22 @@ class TestCachedPrefixBootReadinessGuardrails:
     host running it, and on the Fedora box that produced this listing uid 1001
     and 1002 are unrelated accounts, so the names it prints mean nothing.
 
+    A tenth defect was the repair itself.  `find "$LFS" ... -uid "$BUILD_UID"
+    -exec chown -h 0:0' also matches the starting point, so the directory the
+    two stages write their ISO into became root-owned, and the final stage ended
+    with `libburn : SORRY : Failed to open device (a pseudo-drive) : Permission
+    denied' and exit 32 (20261129 installer.log, `Stage failed: installer (exit
+    code: 32)').  The same reset, seen from the pack, is worse than a failed
+    build: an unprivileged mksquashfs cannot read the root-owned 0600 and 0750
+    members, does not fail, logs "Failed to read file X, creating empty file"
+    (71 of them in that same log, among them etc/ssh/ssh_host_rsa_key,
+    usr/sbin/mount.nfs, var/log/btmp and usr/libexec/ssh-keysign) and ships a
+    hollow rootfs.  Both stages now pack and write as root and hand every
+    product back.
+
     Everything pinned here repairs rather than refuses.  An added check is a
-    hostage -- it can stop an image that used to ship -- so three of these tests
-    execute the shipped blocks and assert the pack is still reached.
+    hostage -- it can stop an image that used to ship -- so several of these
+    tests execute the shipped blocks and assert the pack is still reached.
     """
 
     LIVE = Path('final/15-create-live-system.sh')
@@ -8062,6 +8075,143 @@ class TestCachedPrefixBootReadinessGuardrails:
             assert code.index('BUILD_UID=$(id -u)') \
                 < code.index(self.PACK_CALL[script]), \
                 f'{script} repairs after packing, which fixes nothing'
+
+    def test_the_pack_and_the_iso_write_run_privileged(self):
+        """The tree this stage packs was just chowned to root, for the image's sake.
+
+        So the packer has to be able to read it and the ISO has to land somewhere
+        the build user can write: `$SUDO' on both, and $LFS handed back after the
+        archive is written, because builder.py still drops build_info.json and
+        sbom.spdx.json there (builder.py writes them into output_dir) and the
+        workflow's own `test -s' runs as the runner.  Measured on 20261129 without
+        it: exit 32 from xorriso, no image, and 71 empty members among the
+        107796 files of the squashfs that same stage had just written.
+        """
+        iso_var = {self.INSTALLER: '$INSTALLER_ISO', self.LIVE: '$ISO_OUT'}
+        for script in (self.INSTALLER, self.LIVE):
+            code = self._code(script.read_text())
+            pack_line = next(line for line in code.splitlines()
+                             if self.PACK_CALL[script] in line)
+            assert pack_line.strip().startswith('$SUDO mksquashfs'), \
+                f'{script} packs a root-owned tree as the build user and '\
+                f'calls that a success'
+            assert code.count('xorriso -as mkisofs') == \
+                code.count('$SUDO xorriso -as mkisofs'), \
+                f'{script} still writes an ISO unprivileged in one boot mode'
+            assert f'hand_back "{iso_var[script]}"' in code, \
+                f'{script} leaves the ISO root-owned for the read-back gates, '\
+                f'the workflow test -s and upload-artifact'
+            assert 'hand_back "$SQUASHFS"' in code or \
+                'hand_back "$ISO_ROOT/live.squashfs"' in code, \
+                f'{script} leaves the squashfs unreadable to its own verifier'
+            assert '$SUDO chown "$BUILD_UID:$BUILD_GID" "$LFS"' in code, \
+                f'{script} never gives the tree directory back'
+            # Order is the whole fix: reset, pack, hand the directory back, write.
+            assert code.index('-uid "$BUILD_UID" -exec chown -h 0:0') \
+                < code.index('$SUDO mksquashfs'), \
+                f'{script} hands $LFS back before it is packed'
+            assert code.index('$SUDO mksquashfs') \
+                < code.index('$SUDO chown "$BUILD_UID:$BUILD_GID" "$LFS"') \
+                < code.index('$SUDO xorriso -as mkisofs'), \
+                f'{script} writes the ISO before packing, or hands the '\
+                f'directory back after the pack and before the reset'
+
+    def test_the_handback_cannot_abort_the_stage(self):
+        """A helper that dies is worse than the ownership it failed to fix.
+
+        Every stage runs under `set -e' (both files set -euo pipefail), so the
+        handback has to be tolerant on both of its commands and a no-op for a
+        build that was already privileged.
+        """
+        for script in (self.INSTALLER, self.LIVE):
+            code = self._code(script.read_text())
+            assert 'BUILD_GID=$(id -g)' in code, f'{script} chowns to uid:'
+            start = code.index('hand_back() {')
+            helper = code[start:code.index('\n}\n', start)]
+            assert '[ "$BUILD_UID" != "0" ] || return 0' in helper, \
+                f'{script} runs a root handback as root for nothing'
+            assert 'echo "[WARN] could not hand back' in helper, \
+                f'{script} fails silently when a product stays out of reach'
+            assert '$SUDO chmod a+r "$@" 2>/dev/null || true' in helper, \
+                f'{script} lets a refused chmod abort the stage'
+            assert 'exit 1' not in helper
+
+    def test_an_unprivileged_pack_hollows_what_it_cannot_read(self, tmp_path):
+        """The premise for `$SUDO mksquashfs', measured rather than asserted.
+
+        squashfs-tools reports an unreadable member and exits 0, so a stage that
+        trusts the exit status ships a rootfs whose /etc/shadow is 0 bytes.  If a
+        future version starts failing instead, this test says so and the stage
+        can go back to trusting the status.
+        """
+        if shutil.which('mksquashfs') is None or \
+                shutil.which('unsquashfs') is None:
+            pytest.skip('squashfs-tools not installed on this host')
+        if os.geteuid() == 0:
+            pytest.skip('root reads a 0000 file, so the premise needs a '
+                        'non-root run')
+        tree = tmp_path / 'tree'
+        (tree / 'usr' / 'sbin').mkdir(parents=True)
+        for member in (tree / 'etc_shadow', tree / 'usr' / 'sbin' / 'mount.nfs'):
+            member.write_text('the bytes the image needs\n')
+            os.chmod(member, 0o000)
+        archive = tmp_path / 'hollow.squashfs'
+        done = subprocess.run(
+            ['mksquashfs', str(tree), str(archive), '-comp', 'xz', '-noappend'],
+            capture_output=True, text=True)
+        if done.returncode != 0:
+            pytest.skip(f'the installed squashfs-tools fails outright, so the '
+                        f'hollowing premise no longer holds: {done.stderr}')
+        # mksquashfs reports the unreadable members on stderr, not stdout
+        # (measured here); counting only one stream would pass on an archive
+        # that shipped hollow.
+        assert (done.stdout + done.stderr).count('Failed to read file') == 2, \
+            done.stdout + done.stderr
+        for name in ('etc_shadow', 'usr/sbin/mount.nfs'):
+            content = subprocess.run(
+                ['unsquashfs', '-no-progress', '-cat', str(archive), name],
+                capture_output=True, text=True)
+            assert content.stdout == '', \
+                f'{name} still reached the archive with its content, so the '\
+                f'privilege this stage asks for is unexplained'
+
+    def test_a_read_only_parent_costs_the_iso_write(self, tmp_path):
+        """The other half of the premise, and the mutation proof for the handback.
+
+        Measured on this tree with the real exit code the stage reported: writing
+        into a directory the caller cannot write is not a warning for xorriso, it
+        is exit 32 with `Failed to open device (a pseudo-drive) : Permission
+        denied' - and 32 is exactly what `Stage failed: installer (exit code: 32)'
+        carried into the nightly log.  The same command succeeds the moment the
+        directory is writable again, which is what handing $LFS back restores.
+        """
+        if shutil.which('xorriso') is None:
+            pytest.skip('xorriso not installed on this host')
+        if os.geteuid() == 0:
+            pytest.skip('CAP_DAC_OVERRIDE makes a 0555 parent writable for root')
+        src = tmp_path / 'iso-root'
+        src.mkdir()
+        (src / 'index.html').write_text('boot payload\n')
+        parent = tmp_path / 'lfs'
+        parent.mkdir()
+        iso = parent / 'x.iso'
+        os.chmod(parent, 0o555)
+        try:
+            blocked = subprocess.run(
+                ['xorriso', '-as', 'mkisofs', '-o', str(iso), str(src)],
+                capture_output=True, text=True)
+            assert blocked.returncode == 32, \
+                f'xorriso changed its failure mode: {blocked.returncode}'
+            assert 'Permission denied' in blocked.stderr, blocked.stderr
+            assert 'Failed to open device (a pseudo-drive)' in blocked.stderr
+            os.chmod(parent, 0o755)
+            written = subprocess.run(
+                ['xorriso', '-as', 'mkisofs', '-o', str(iso), str(src)],
+                capture_output=True, text=True)
+            assert written.returncode == 0, written.stderr
+            assert iso.stat().st_size > 32768, iso.stat()
+        finally:
+            os.chmod(parent, 0o755)
 
     def test_the_setuid_sweep_names_the_programs_the_image_needs(self):
         """chown clears S_ISUID, and four of those programs are the login path.

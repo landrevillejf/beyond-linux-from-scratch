@@ -1438,47 +1438,56 @@ class TestLg3dBaseCacheMountpoints:
         assert restore_pos < build_pos
 
 
-class TestLg3dBaseCacheHandshake:
-    """Guardrails for the lg3d base-prefix-cache handshake.
+class TestLg3dCacheIsOptional:
+    """Guardrails for the lg3d cache policy: an optimisation, never a dependency.
 
-    lg3d restores the prefix build-base-cache.yml publishes and resumes at
-    build-kernel, but the two only ever met by cron luck.  Nightly #102 (all
-    clock times local, America/New_York; the API speaks UTC, five hours
-    ahead): the producer started at 20:39 and its assets landed at 23:17 and
-    00:50, while the nightly restore looked for them at 22:06/22:07.  A miss
-    is deliberately non-fatal, so BOTH legs quietly rebuilt the whole 2h38m
-    prefix: the systemd job took 4h20m of wall clock, the sysvinit job ran
-    5h30m and was killed by its own budget having written no ISO.
+    lg3d restores the rootfs prefix build-base-cache.yml publishes and resumes
+    at build-kernel.  When base-cache-latest does not carry this commit's key,
+    the leg has to build from scratch - downloading every source itself - and
+    still ship an ISO.  Nothing here may wait for the producer or start it.
 
-    ensure-base-cache removes the timing assumption: it computes the same key
-    the restore will ask for, waits out an in-flight producer or dispatches
-    one, and polls until the assets land.  Each assertion below protects one
-    way that could quietly stop being true - or one way the wait could cost
-    an ISO.  This behaviour is proven by the local stub harness (nine
-    simulated paths under bash -e), not by burning a 5 h lg3d leg on a PR
-    branch; the CI evidence is the nightly on main after the merge.
+    Both directions are measured.  Nightly #102: the producer ran 20:39-00:50
+    (all times local, America/New_York; the API speaks UTC, five hours ahead)
+    while the restore looked for its assets at 22:06, both legs rebuilt 2h38m of
+    cached stages, the systemd leg took 4h20m of wall clock and the sysvinit leg
+    was killed by its own budget having written no ISO.  An `ensure-base-cache`
+    handshake job was added against that, and it went the wrong way: measured on
+    run 46174209722, build-base-cache.yml took a workflow_dispatch 22 seconds
+    after the lg3d run started, so a release pipeline was reaching out to
+    dispatch another pipeline and then spending its budget waiting for it.  The
+    job is gone; what is left is a miss that costs time and never an image.
+
+    Every assertion below pins one way that miss could turn back into a failure.
+    The two behavioural ones execute the committed restore step under `bash -e'
+    - the shell the runner really uses - against a stubbed `gh', which is the
+    same proof style as TestCachedPrefixBootReadinessGuardrails.
     """
 
     WORKFLOW = "looking-glass.yml"
-    JOB = "ensure-base-cache"
 
     def _read(self, name=WORKFLOW):
         return Path(f".github/workflows/{name}").read_text()
 
-    def _job(self):
-        workflow = self._read()
-        start = workflow.index(f"  {self.JOB}:\n")
-        end = workflow.index("  build-profiles:\n", start)
-        return workflow[start:end]
+    @staticmethod
+    def _code(text):
+        """Drop comment lines, so an absence assertion is not tripped by the
+        comment that explains what was removed (this file's own style)."""
+        return "\n".join(line for line in text.splitlines()
+                         if not line.lstrip().startswith("#"))
+
+    def _step_run(self, name, workflow=None):
+        """One step's committed `run:' body, from the first line after it."""
+        workflow = workflow or self._read()
+        step = workflow.split(f"      - name: {name}\n")[1]
+        step = step.split("\n      - name: ")[0]
+        return step[step.index("run: |\n") + len("run: |\n"):]
 
     def _key_tokens(self, workflow, occurrence=0):
         """The path list one `git ls-tree -r HEAD --' hashes, as tokens.
 
-        The handshake captures the list into a variable and pipes the
-        variable to sha256sum further down, so the block cannot be delimited
-        by 'cut -c1-12' the way the other three copies can; stop at the first
-        thing that ends the list instead (the '| sha256sum' pipe or the '$( )'
-        closing paren).
+        The list spans backslash-continued lines, so it is read as tokens and
+        compared token by token; it stops at the first thing that ends it (the
+        '| sha256sum' pipe or a '$( )' closing paren).
         """
         starts = [m.start() for m in
                   re.finditer(r"git ls-tree -r HEAD --", workflow)]
@@ -1490,172 +1499,289 @@ class TestLg3dBaseCacheHandshake:
         body = head[:min(ends)] if ends else head
         return body.replace(chr(92), " ").split()
 
-    def test_the_build_waits_for_the_handshake(self):
-        """The fix in one line: build-profiles must NEED the handshake job,
-        otherwise the legs start on their own schedule and the race is back.
+    def _run_restore_step(self, tmp_path, gh_body, git_body=None):
+        """Play the committed restore step with `gh' stubbed, under `bash -e'.
+
+        The runner evaluates every `run:' block as `bash -e {0}', so the only
+        shell semantics that decide whether a miss costs the ISO are the ones a
+        bare `bash -e' gives.  The step's two absolute scratch paths are
+        retargeted into tmp_path and `sudo' becomes a passthrough, so nothing
+        here needs privileges or touches a real /tmp.
+        """
+        shim = tmp_path / "bin"
+        shim.mkdir()
+        stubs = [("gh", gh_body), ('sudo', 'exec "$@"')]
+        if git_body is not None:
+            stubs.append(("git", git_body))
+        for tool, body in stubs:
+            stub = shim / tool
+            stub.write_text(f"#!/bin/bash\n{body}\n")
+            stub.chmod(0o755)
+        script = tmp_path / "restore-step.sh"
+        script.write_text(
+            self._step_run("Restore base prefix cache")
+            .replace("${{ matrix.init }}", "sysvinit")
+            .replace("${{ matrix.arch }}", "x86_64")
+            .replace("${{ github.repository }}", "owner/repo")
+            .replace("/tmp/base-cache", str(tmp_path / "base-cache"))
+            .replace("/tmp/lfs-build", str(tmp_path / "build")))
+        out = tmp_path / "github_output"
+        wrapper = tmp_path / "run-step.sh"
+        wrapper.write_text(
+            '#!/bin/bash\n'
+            f'export PATH="{shim}:$PATH"\n'
+            f'export GITHUB_OUTPUT="{out}"\n'
+            f'exec bash -e "{script}"\n')
+        done = subprocess.run(["bash", str(wrapper)],
+                              capture_output=True, text=True)
+        return done, out.read_text() if out.exists() else ""
+
+    def test_the_workflow_has_no_cache_handshake_job(self):
+        """No waiting, and no dispatching: the machinery must not be present.
+
+        `gh workflow run' is the load-bearing line - it is how an ISO release
+        came to start a second workflow - and `actions: write' is the permission
+        that call needs, so a handshake restored without it would fail quietly
+        rather than loudly.  The polling loop's own vocabulary is pinned absent
+        too, because a wait that cannot be named is a wait nobody can remove.
+        """
+        workflow = self._code(self._read())
+        assert "ensure-base-cache" not in workflow
+        assert "gh workflow run" not in workflow
+        assert "gh run list" not in workflow
+        assert "actions: write" not in workflow
+        assert "DEADLINE_MIN" not in workflow
+
+    def test_the_build_needs_only_the_change_probe(self):
+        """The one dependency is the job that decides whether to run at all.
+
+        A second entry in `needs:' is how a cache check gets to gate an ISO,
+        and `needs: [check_changes, ensure-base-cache]' is precisely what the
+        handshake grew before it was removed.
         """
         workflow = self._read()
-        assert f"  {self.JOB}:\n" in workflow
         build = workflow[workflow.index("  build-profiles:\n"):]
         header = build.split("\n      - name:")[0]
-        assert "needs: [check_changes, ensure-base-cache]" in header
+        assert re.search(r"^    needs: check_changes$", header, re.M), header
+        assert "needs: [" not in header, header
 
-    def test_a_red_or_cancelled_handshake_still_builds(self):
-        """A handshake that waits 270 minutes and then times out must not
-        skip the ISO build; a needs-only wiring would skip it, which is the
-        exact class of regression that made #102 publish nothing."""
+    def test_the_build_runs_however_the_other_jobs_go(self):
+        """`!cancelled() && !failure()' keeps the leg alive when anything else
+        in the run is red or stopped; a needs-only wiring skips the ISO with it.
+        """
         workflow = self._read()
         build = workflow[workflow.index("  build-profiles:\n"):]
         guard = next(line for line in build.splitlines()
                      if line.strip().startswith("if: needs.check_changes"))
         assert "!cancelled()" in guard and "!failure()" in guard, guard
 
-    def test_handshake_deadline_is_shorter_than_its_own_job_budget(self):
-        """The step must always reach its report; a job killed by the
-        platform mid-wait leaves no status and no explanation in the log."""
-        job = self._job()
-        deadline = int(re.search(r'DEADLINE_MIN: "(\d+)"', job).group(1))
-        budget = int(re.search(r"timeout-minutes: (\d+)", job).group(1))
-        assert deadline < budget - 15, (deadline, budget)
-        assert budget <= 360, budget
+    def test_the_job_budget_fits_a_from_scratch_leg(self):
+        """360 is the ceiling the platform allows, and it is what a miss needs.
 
-    def test_handshake_deadline_covers_the_measured_publish_gap(self):
-        """270 is not a round number: the restore looked at 22:06/22:07 and
-        the two prefixes landed 71 and 164 minutes later.  A deadline under
-        that gap would wait, give up, and rebuild anyway."""
-        job = self._job()
-        deadline = int(re.search(r'DEADLINE_MIN: "(\d+)"', job).group(1))
-        assert deadline >= 170, deadline
-
-    def test_no_path_through_the_handshake_can_fail_the_job(self):
-        """The step is executed by the runner as `bash -e {0}', so an
-        unguarded failing command aborts it; set +e and the absence of any
-        exit 1 are what keep a bad handshake a delay rather than a lost ISO.
+        Measured on this workflow, timestamps as the API answers them (UTC): a
+        HIT leg is 1h42m - runs 46219558886 (03:16:25Z -> 04:58:24Z) and
+        46196889661 (22:29:53Z -> 00:12:41Z).  A MISS adds the whole prefix
+        rebuild - 2h38m of stages - so about 4h20m, which is the wall clock
+        nightly #102's systemd leg actually took.  The 330 this job used to carry
+        left 70 minutes of slack for that path, and #102's sysvinit leg was
+        killed at exactly 330 having written no ISO.
         """
-        job = self._job()
-        assert "set +e" in job
-        assert "exit 1" not in job
-        assert re.search(r"^\s*set -e\b", job, re.M) is None
-        # every reported status reaches finish(), the only place that writes
-        # the output and exits 0
-        lines = job.splitlines()
-        reported = []
-        for i, line in enumerate(lines):
-            if re.match(r"^\s+status=[a-z-]+$", line):
-                reported.append(line.strip())
-                window = "\n".join(lines[i + 1:i + 4])
-                assert "finish" in window, line.strip()
-        assert len(set(reported)) >= 6, reported
+        workflow = self._read()
+        build = workflow[workflow.index("  build-profiles:\n"):]
+        budget = int(re.search(r"timeout-minutes: (\d+)", build).group(1))
+        assert budget == 360, budget
+        assert "timeout-minutes: 480" not in workflow
 
-    def test_handshake_reads_the_same_ref_as_the_consumer(self):
-        """The key hashes content, so a handshake on the event SHA and a
-        restore on main can ask for different prefixes.  Both check out main.
+    def _require_git(self):
+        """The step derives its key from the tree, so it needs a checkout."""
+        probe = subprocess.run(
+            ["git", "ls-tree", "-r", "HEAD", "--", "VERSION"],
+            capture_output=True, text=True)
+        if probe.returncode != 0:
+            pytest.skip("the cache key is computed from a git tree")
+
+    def test_a_missing_prefix_cache_reports_a_miss_and_survives(self, tmp_path):
+        """The committed step, under `bash -e', against a release that lacks the
+        asset: exit 0 and hit=false, the two facts the build step reads.
         """
-        def ref_lines(block):
-            # comments are allowed to NAME ref: main (mine do); only the
-            # checkout mapping key counts
-            return [line.strip() for line in block.splitlines()
-                    if line.strip() in ("ref: main", "ref: ${{ github.ref }}")]
+        self._require_git()
+        done, out = self._run_restore_step(tmp_path, "exit 1")
+        assert done.returncode == 0, \
+            f"an unavailable cache killed the step: {done.stderr}"
+        assert "No base cache published for base-sysvinit-x86_64-" in done.stdout
+        assert "Base prefix cache hit: false" in done.stdout
+        assert "hit=false" in out, out
+        # Nothing was unpacked over the tree the build is about to create.
+        assert not (tmp_path / "build").exists()
 
-        job = self._job()
-        checkout = job.split("steps:")[1].split("- name:")[0]
-        assert ref_lines(checkout) == ["ref: main"], checkout
+    def test_a_corrupt_prefix_cache_reports_a_miss_and_survives(self, tmp_path):
+        """Bytes that fail their own digest are a miss, not a half-extracted
+        prefix that the build then boots.
+        """
+        self._require_git()
+        corrupt = (
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--pattern" ]; then\n'
+            '    shift\n'
+            '    case "$1" in\n'
+            '      *.sha256)\n'
+            '        prefix="${1%.sha256}"\n'
+            '        printf "payload\\n" > "$prefix.tar.zst.part-00"\n'
+            '        printf "deadbeef  %s.tar.zst.part-00\\n" "$prefix" '
+            '> "$1" ;;\n'
+            '    esac\n'
+            '  fi\n'
+            '  shift\n'
+            'done\n'
+            'exit 0')
+        done, out = self._run_restore_step(tmp_path, corrupt)
+        assert done.returncode == 0, \
+            f"a bad digest killed the step: {done.stderr}"
+        assert "Base cache checksum mismatch - building from scratch" \
+            in done.stdout, done.stdout
+        assert "hit=false" in out, out
+        assert not (tmp_path / "build").exists()
+
+    def test_the_build_resumes_only_on_a_reported_hit(self):
+        """The policy in two lines: RESUME_ARGS is empty unless the restore
+        step itself reported a hit, so a miss runs the full stage list and
+        downloads every source instead of resuming into a tree that is not there.
+        """
+        build = self._step_run(
+            "Build release profile ${{ matrix.profile }} / "
+            "${{ matrix.init }} / ${{ matrix.arch }}")
+        assert 'RESUME_ARGS=""' in build
+        assert 'if [ "${{ steps.base_cache.outputs.hit }}" == "true" ]; '\
+            'then' in build
+        assert build.index('RESUME_ARGS=""') < build.index(
+            'RESUME_ARGS="--resume-from $BASE_CACHE_RESUME_STAGE"')
+        assert "Base cache miss" in build, "the miss is not said out loud"
+
+    def test_a_package_cache_miss_downloads_fresh(self):
+        """The other tier obeys the same rule, and it is the visible one: no
+        packages-cache-latest release means the sources get downloaded by the
+        build, never a red step or an empty directory handed to the stage.
+        """
+        workflow = self._read()
+        restore = self._step_run("Restore package cache from release")
+        assert "No cache release found" in restore
+        assert "No cached packages found, will download during build" in restore
+        marker = "      - name: Restore package cache from release\n"
+        step = workflow.split(marker)[1].split("\n      - name: ")[0]
+        assert "continue-on-error: true" in step, "the restore can still abort"
+        status = self._step_run("Check cache status")
+        assert "hit=false" in status
+        assert "Will download packages during build" in status
+
+    def test_the_build_checks_out_the_tree_the_key_hashes(self):
+        """The key is a digest of content, and base-cache-latest is published
+        from main; a leg that checks out the event SHA can ask for a prefix that
+        was never built.  Measured the other way round on nightly #102.
+        """
         workflow = self._read()
         build = workflow.split("  build-profiles:\n")[1]
-        build_checkout = build.split("steps:")[1].split("- name:")[0]
-        assert ref_lines(build_checkout) == ["ref: main"], build_checkout
+        checkout = build.split("steps:")[1].split("- name:")[0]
+        mapped = [line.strip() for line in checkout.splitlines()
+                  if line.strip() in ("ref: main", "ref: ${{ github.ref }}")]
+        assert mapped == ["ref: main"], checkout
+
+    def test_the_producer_still_runs_on_its_own_clock(self):
+        """Dropping the handshake is only safe while the producer publishes on a
+        schedule of its own, or every leg would miss forever.
+        """
+        publisher = self._read("build-base-cache.yml")
+        assert "schedule:" in publisher
+        assert re.search(r"-\s+cron:", publisher), "no timed producer"
+        assert "tag_name: base-cache-latest" in publisher
 
     def test_all_key_lists_are_the_same_list(self):
-        """Drift between the producer, the two lg3d consumers and nightly is
-        a permanent silent miss - the very bug this job exists to catch."""
+        """Drift between the publisher, the lg3d restore and nightly is a
+        permanent silent miss: the leg rebuilds the prefix every night, and
+        nothing in the log looks wrong while it does.
+        """
         lg3d = self._read()
         nightly = self._read("nightly.yml")
         publisher = self._read("build-base-cache.yml")
         copies = {
-            "lg3d handshake": self._key_tokens(lg3d, 0),
-            "lg3d restore": self._key_tokens(lg3d, 1),
+            "lg3d restore": self._key_tokens(lg3d, 0),
             "nightly restore": self._key_tokens(nightly, 0),
             "publisher": self._key_tokens(publisher, 0),
         }
+        assert len([m for m in re.finditer(r"git ls-tree -r HEAD --", lg3d)]) \
+            == 1, "looking-glass.yml grew a second key computation to drift"
         for name, tokens in copies.items():
             assert tokens, name
             assert tokens == copies["publisher"], (
                 f"{name} hashes a different input list than the publisher: "
                 f"{set(tokens) ^ set(copies['publisher'])}")
 
-    def test_rehashing_through_a_variable_keeps_the_digest(self):
-        """The handshake hashes a captured variable, the other copies pipe
-        straight into sha256sum.  That is only equivalent while the capture
-        and the re-feed produce the same bytes - measured here on the real
-        repository tree, not argued."""
-        probe = subprocess.run(
-            ["git", "ls-tree", "-r", "HEAD", "--", "VERSION"],
-            capture_output=True, text=True)
-        if probe.returncode != 0:
-            pytest.skip("not inside a git checkout")
+    def test_the_step_derives_the_publishers_digest(self, tmp_path):
+        """Run the step and read the prefix it asked for, then compute the
+        digest the documented way and require the two to agree.
+
+        The list being equal is not enough - ordering, the backslash
+        continuations and the `cut -c1-12' all reach the value - so this
+        measures the committed step rather than arguing about it.
+        """
+        self._require_git()
+        done, _out = self._run_restore_step(tmp_path, "exit 1")
+        assert done.returncode == 0, done.stderr
+        asked = re.search(r"Looking for (base-\S+) in base-cache-latest",
+                          done.stdout)
+        assert asked, done.stdout
         paths = self._key_tokens(self._read(), 0)
         direct = subprocess.run(
-            f"git ls-tree -r HEAD -- {' '.join(paths)} | sha256sum | cut -c1-12",
+            f"git ls-tree -r HEAD -- {' '.join(paths)} "
+            "| sha256sum | cut -c1-12",
             shell=True, capture_output=True, text=True, check=True).stdout.strip()
-        via_var = subprocess.run(
-            'list=$(git ls-tree -r HEAD -- '
-            + ' '.join(paths)
-            + '); printf "%s\\n" "$list" | sha256sum | cut -c1-12',
-            shell=True, capture_output=True, text=True, check=True).stdout.strip()
-        assert via_var == direct, (via_var, direct)
+        assert asked.group(1) == f"base-sysvinit-x86_64-{direct}", (
+            asked.group(1), direct)
 
-    def test_key_guard_is_not_dead_code(self):
-        """sha256sum of an empty stream is a valid 12-hex digest (measured:
-        an unreadable path hashes to 01ba4719c80b), so testing the digest for
-        emptiness can never fire.  The guard must sit on the blob list."""
-        job = self._job()
-        # comments may name the dead form to explain it; only code counts
-        code = "\n".join(line for line in job.splitlines()
-                         if not line.lstrip().startswith("#"))
-        assert '[ -z "$BASE_TREE" ]' in code
-        assert '[ -z "$BASE_KEY" ]' not in code
-        # ... and the re-feed has to be the exact form that
-        # test_rehashing_through_a_variable_keeps_the_digest just proved
-        # digest-equivalent to the direct pipe the other copies use.
-        assert """printf '%s\\n' "$BASE_TREE" | sha256sum | cut -c1-12""" in code
+    def test_a_failing_key_computation_cannot_abort_the_step(self, tmp_path):
+        """The key line is a command substitution under `bash -e', so a git
+        that cannot answer used to be a failed step and a lost ISO.
 
-    def test_restore_logs_the_handshake_decision(self):
-        """A nightly that rebuilds the prefix must say why in the step log;
-        re-deriving it from the workflow file after the fact is how #102 got
-        misdiagnosed as a cache-key bug instead of a timing bug."""
-        workflow = self._read()
-        restore = workflow[workflow.index("- name: Restore base prefix cache\n"):]
-        restore = restore.split("\n      - name: ")[0]
-        assert "needs.ensure-base-cache.outputs.status" in restore
-        assert workflow.index(f"  {self.JOB}:\n") < workflow.index(
-            "- name: Restore base prefix cache")
-
-    def test_in_flight_detection_is_not_branch_scoped(self):
-        """The wait must count a producer running on ANY ref.
-
-        Both sides hash the tree at ref main - the handshake checks out main
-        and build-base-cache.yml's build job checks out main too - so a
-        producer dispatched on another ref publishes exactly the key this job
-        restores.  Filtering the query by ref was measured wrong on the first
-        live run of this job: a producer had been building on main since
-        06:10:42 local for key 36e4fb5daa6b (identical to the dispatching
-        commit's digest, which hashes no listed path), and 24 minutes later the
-        handshake saw zero in flight on its own ref and dispatched a second
-        producer for the same prefix - runs 42367071203 and 42368745013, both
-        in_progress at once because build-base-cache.yml groups concurrency
-        per workflow plus ref.
+        Measured here: without the `|| BASE_KEY=""' guard the same stub makes
+        the step exit 1 and write no output at all, which is the worst shape of
+        this bug - the leg dies before it can say why.
         """
-        job = self._job()
-        code = "\n".join(line for line in job.splitlines()
-                         if not line.lstrip().startswith("#"))
-        query = [line for line in code.splitlines()
-                 if 'gh run list --workflow "$PRODUCER"' in line]
-        assert len(query) == 1, code
-        assert '--branch' not in query[0], query[0]
-        # The ref still matters where it is load-bearing: the dispatch has to
-        # carry our own workflow file so the producer hashes with our key
-        # list (a PR that edits the list must not publish the old key).
-        assert 'gh workflow run "$PRODUCER" --repo "$REPO" --ref "$REF_NAME"' \
-            in code
-        # and the in-flight count must still ignore finished runs
-        assert 'select(.status == "in_progress" or .status == "queued")' in code
+        self._require_git()
+        done, out = self._run_restore_step(tmp_path, "exit 1", git_body="exit 1")
+        assert done.returncode == 0, (
+            "a key that cannot be computed must still fall through to a miss: "
+            f"{done.stderr}")
+        assert "hit=false" in out, out
+        assert "No base cache published for base-sysvinit-x86_64-" in done.stdout
+
+    def test_a_miss_says_why_in_the_step_log(self):
+        """A leg that rebuilds the prefix has to name the reason in its own log;
+        re-deriving it from the workflow afterwards is how #102 got diagnosed as
+        a cache-key bug when it was a timing one.  The old step also printed the
+        handshake's status, and that wiring is gone with the job.
+        """
+        workflow = self._read()
+        restore = self._step_run("Restore base prefix cache")
+        for reason in ("No base cache published for", "Base cache checksum "
+                       "mismatch - building from scratch",
+                       "Base cache extraction failed - building from scratch"):
+            assert reason in restore, reason
+        assert "needs.ensure-base-cache" not in workflow
+        assert workflow.index("      - name: Restore base prefix cache\n") \
+            < workflow.index("      - name: Build release profile")
+
+    def test_the_disk_image_step_only_runs_on_a_hit(self):
+        """Recreating the image repairs something a cached prefix does not carry.
+
+        On a miss the normal stage list builds it, so this step must not run -
+        letting it run would put a second way to fail the leg onto the path that
+        is supposed to be the safe one.
+        """
+        workflow = self._read()
+        step = workflow[workflow.index(
+            "      - name: Recreate disk image after cache restore\n"):]
+        gate = next(line.strip() for line in step.splitlines()
+                    if line.strip().startswith("if:"))
+        assert gate == "if: steps.base_cache.outputs.hit == 'true'", gate
+        assert workflow.index(
+            "      - name: Recreate disk image after cache restore\n") \
+            < workflow.index("      - name: Build release profile")

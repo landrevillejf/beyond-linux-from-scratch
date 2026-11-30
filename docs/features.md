@@ -6,7 +6,7 @@ The LFS/BLFS builder is a single Python orchestrator (`builder.py`) that provide
 - 17 predefined profiles + 1 custom template (`minimal`, `gnu-free`, `gnu-free-full`, `xfce`, `gnome`, `java-dev`, `secure`, `full`, `arm64`, `audio-cli`, `pinebook`, `audio-studio`, `kde`, `lxqt`, `server`, `brax3`, `lg3d`, `custom`).
 - Each profile defines packages, desktop, init system, live-system flag, security hardening, privacy tools, package manager, system updater and (for ARM/mobile) cross-compilation and bootloader.
 - Inspect them with `--list-profiles` and `--profile-info <profile>`.
-- `lg3d` provisions a bare X11/Xorg host (no Wayland, no display manager), installs Project Looking Glass to `/opt/lg3d`, and wires it as the X11 session -- on `systemd` a unit hands off to `xinit` -> `run-lg3d.sh` from `graphical.target`, on `sysvinit` an `/etc/rc.d/init.d/lg3d` launcher is respawned from `inittab` on runlevel 5 -- in `iso` mode by default (`run-lg3d.sh --iso -x`, which runs the composited 2D desktop and the window manager/compositor in one JVM; `compositor`/`2d`/`swing`/`dev` selectable via the profile's `lg3d_mode`); the binding host contracts live in `docs/lfs-x11-contract.md` and `docs/lfs-iso-contract.md`. The dedicated `lg3d.yml` nightly builds the profile on both init systems.
+- `lg3d` provisions a bare X11/Xorg host (no Wayland), installs Project Looking Glass to `/opt/lg3d`, and wires it as the X11 session -- on `systemd` a unit hands off to `xinit` -> `run-lg3d.sh` from `graphical.target`, on `sysvinit` an `/etc/rc.d/init.d/lg3d` launcher is respawned from `inittab` on runlevel 5; because the profile sets `display_manager: true`, LightDM owns `:0` and offers the five `lg3d-*.desktop` entries at a real login screen instead, and the standalone boot-graph enable is skipped so the two never fight for the display -- in `iso` mode by default (`run-lg3d.sh --iso -x`, which runs the composited 2D desktop and the window manager/compositor in one JVM; `compositor`/`2d`/`swing`/`dev` selectable via the profile's `lg3d_mode`); the binding host contracts live in `docs/lfs-x11-contract.md` and `docs/lfs-iso-contract.md`. The dedicated `looking-glass.yml` nightly runs the single `sysvinit` leg and publishes a BIOS-only ISO (`--boot bios`). It restores the shared base prefix when `base-cache-latest` already carries this commit's key and otherwise builds from scratch and downloads every source itself: the cache is an optimisation, never a prerequisite, and the workflow neither waits for the producer nor dispatches it.
 
 ### ⚙️ **Init Systems** (5)
 - Choice of `sysvinit`, `systemd`, `openrc`, `runit`, or `s6` (via `--init`).
@@ -93,7 +93,7 @@ The LFS/BLFS builder is a single Python orchestrator (`builder.py`) that provide
 - Wallpaper generator and system audit scripts.
 
 ### ⏱️ **CI/CD Automation**
-- Cache generation pipelines, a shared base prefix cache (`build-base-cache.yml`), full ISO release pipelines and ISO-from-cache reconstruction.
+- Cache generation pipelines, a shared base prefix cache (`build-base-cache.yml`), full ISO release pipelines and ISO-from-cache reconstruction. Every consumer treats both cache tiers as an optimisation: a miss says so in its own log, builds from scratch and downloads fresh sources, and no build workflow dispatches the producer.
 - Nightly profile matrix builds with concurrency control and per-job budgets.
 - Build, benchmark, cross-compile verification, CodeQL and Codacy security scans.
 

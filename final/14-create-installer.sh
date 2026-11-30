@@ -427,6 +427,20 @@ done
 # throughout: nothing here may cost the build an image it can produce.
 # ---------------------------------------------------------------------------
 BUILD_UID=$(id -u)
+BUILD_GID=$(id -g)
+
+# A tool run through $SUDO leaves its output root-owned, and everything that
+# reads it afterwards runs as another user: the unsquashfs gates below, the
+# xorriso -indev read-back, the workflow's `test -s` and upload-artifact.  Hand
+# each product back.  Tolerant by design - losing the handback costs a warning,
+# never an image - and a no-op when the stage already runs as root.
+hand_back() {
+    [ "$BUILD_UID" != "0" ] || return 0
+    $SUDO chown "$BUILD_UID:$BUILD_GID" "$@" 2>/dev/null ||
+        echo "[WARN] could not hand back $* to $BUILD_UID:$BUILD_GID"
+    $SUDO chmod a+r "$@" 2>/dev/null || true
+}
+
 if [ "$BUILD_UID" != "0" ]; then
     $SUDO find "$LFS" -xdev \
         \( -path "$LFS/logs" -o -path "$LFS/sources" -o -path "$LFS/tmp" \
@@ -624,7 +638,16 @@ echo "[INFO] Creating squashfs..."
 # used to be excluded here, and a wildcard matching a directory prunes its
 # whole subtree, which is how every 0.57.4 image shipped without the cgroup2
 # mountpoint.
-mksquashfs "$LFS" "$ISO_ROOT/live.squashfs" -comp xz -noappend \
+#
+# The pack runs as root, and that is not cosmetic: the ownership reset above
+# leaves the tree root-owned, and an unprivileged mksquashfs cannot read the
+# 0600/0750 members.  It does not fail - it logs "Failed to read file X,
+# creating empty file" and packs a 0-byte placeholder, which is how a rootfs
+# ships hollow: the 20261129 installer.log counts 71 of them among the 107796
+# files that run packed -- etc/ssh/ssh_host_rsa_key, etc/crypttab,
+# usr/sbin/mount.nfs, usr/libexec/ssh-keysign, var/log/btmp.  Root also records
+# the owners the reset just set.
+$SUDO mksquashfs "$LFS" "$ISO_ROOT/live.squashfs" -comp xz -noappend \
     "${NODE_PSEUDO[@]}" \
     -wildcards \
     -e "proc/*" "run/*" "tmp/*" "lost+found/*" \
@@ -632,6 +655,7 @@ mksquashfs "$LFS" "$ISO_ROOT/live.squashfs" -comp xz -noappend \
     "tools/*" "packages/*" "lpm-repo/*" "sysroot/*" \
     "${NODE_EXCLUDE[@]}" \
     "*.iso" "*.iso.sig"
+hand_back "$ISO_ROOT/live.squashfs"
 
 # Prove the boot-critical paths landed in the image: mksquashfs exits 0 no
 # matter what its wildcards pruned.
@@ -689,6 +713,20 @@ for packed in $(printf '%s\n' "$LIVE_TREE" |
     fi
 done
 echo "[INFO] Installer rootfs boot paths verified in the squashfs"
+
+# The tree is packed, so $LFS no longer has to be root-owned for the archive's
+# sake; it still has to be a place the build user can write the ISO into and
+# where builder.py can drop build_info.json and sbom.spdx.json afterwards.  The
+# contents keep the owners the reset gave them - that is what went into the
+# squashfs.  Handing only the directory back is what makes the xorriso below,
+# which runs unprivileged in the 0.57.6 and earlier builds, work again: with the
+# reset in place and no handback, xorriso answered `libburn : SORRY : Failed to
+# open device (a pseudo-drive) : Permission denied' and the stage exited 32,
+# so the nightly published no image at all.
+if [ "$BUILD_UID" != "0" ]; then
+    $SUDO chown "$BUILD_UID:$BUILD_GID" "$LFS" 2>/dev/null ||
+        echo "[WARN] $LFS stays owned by root; the ISO write needs $SUDO"
+fi
 
 # Load branding and ensure images exist
 load_branding_config
@@ -841,7 +879,7 @@ if [ "$ARCH" = "aarch64" ]; then
     # -eltorito-alt-boot, and none of the isohybrid options apply – they
     # write an x86 MBR and GPT that arm64 firmware never reads.
     echo "[INFO] Building UEFI-only ISO with xorriso (arm64, ISO level 4)..."
-    xorriso -as mkisofs \
+    $SUDO xorriso -as mkisofs \
         -iso-level 4 \
         -V "$ISO_LABEL" \
         -p "${ISO_PUBLISHER:-Beyond Linux From Scratch}" \
@@ -853,7 +891,7 @@ if [ "$ARCH" = "aarch64" ]; then
         -o "$INSTALLER_ISO" "$ISO_ROOT"
 else
     echo "[INFO] Building ISO with xorriso (BIOS+UEFI, ISO level 4)..."
-    xorriso -as mkisofs \
+    $SUDO xorriso -as mkisofs \
         -iso-level 4 \
         -V "$ISO_LABEL" \
         -p "${ISO_PUBLISHER:-Beyond Linux From Scratch}" \
@@ -868,6 +906,10 @@ else
         -isohybrid-gpt-basdat \
         -o "$INSTALLER_ISO" "$ISO_ROOT"
 fi
+# $INSTALLER_ISO lives in $LFS and was written by the packer above, so it is
+# root-owned; the read-back gates, the workflow's `test -s`, the GPG step and
+# upload-artifact all run as another user.
+hand_back "$INSTALLER_ISO"
 
 # --- VÉRIFIER L'ENTRÉE DE BOOT ---
 # xorriso accepts an -e path that is absent from the tree and then writes an
