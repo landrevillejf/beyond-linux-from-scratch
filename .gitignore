@@ -27,3 +27,6 @@ packages/sources.lock
 *secret*
 *credential*
 *.private
+/.github/agents/
+/.idea/
+/.qoder/
