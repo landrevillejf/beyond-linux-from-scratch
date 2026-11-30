@@ -534,6 +534,162 @@
 
 ### Fixed
 
+- **The nightly stopped publishing an ISO because the ownership repair took away
+  the two stages' right to write it, and packing unprivileged had been shipping
+  a hollow rootfs all along**
+  (`final/14-create-installer.sh`, `final/15-create-live-system.sh`,
+  `tests/test_acceptance_shell.py`)
+
+  Runs 46219558886 (2026-11-29) and 46196889661 (2026-11-28) each logged
+  `Base prefix cache hit: true`, ran 1h42m, and died in the `installer` stage.
+  `build.log:901` of the first one records `Stage failed: installer (exit code:
+  32)` at 2026-11-29 04:58:19, and its `installer.log` ends with `libburn :
+  SORRY : Failed to open device (a pseudo-drive) : Permission denied` followed by
+  `xorriso : FAILURE : libburn indicates failure with writing.`  The newest
+  `lg3d-nightly-*` release is still `lg3d-nightly-20261125`: five nightly runs,
+  no image.  No stage had changed in between.  The regression came from the
+  pack-time ownership sweep this release added (commit `501c843`), which was
+  right about the tree and silent about the two processes that then had to act
+  on it.
+
+  - **The sweep chowned the output directory away from its writer.**  `find
+    "$LFS" -xdev \( <prune list> \) -prune -o -uid "$BUILD_UID" -exec chown -h
+    0:0 '{}' +` matches its starting point, so `$LFS` itself became `root:root`
+    -- and `INSTALLER_ISO` (`final/14:29`) and `ISO_OUT` (`final/15:15`) are both
+    `${LFS}/${ISO_NAME}`, inside it.  Before the sweep the tree directory was the
+    build user's: `looking-glass.yml` ends its restore with `sudo chown -R
+    "$(id -u lfs):$(id -g lfs)" /tmp/lfs-build/build-release`.  Measured here
+    with the real tool, not reasoned about: `xorriso -as mkisofs -o` into a
+    `0555` parent returns **32** with exactly those two messages, and the same
+    command into the same parent after `chmod 0755` returns 0 with an image on
+    disk.  32 is the number in `build.log`.
+  - **And the pack had been lossy for longer than the sweep has existed.**  An
+    unprivileged `mksquashfs` cannot read the members a root-owned install
+    leaves at `0600`/`0750`; it does not fail, it logs `Failed to read file X,
+    creating empty file` and exits 0.  The 20261129 log carries 71 of those
+    lines in a run that reported `Number of files 107796`, and they include
+    `etc/ssh/ssh_host_rsa_key`, `etc/crypttab`, `usr/sbin/mount.nfs`,
+    `usr/libexec/ssh-keysign`, `var/log/btmp` and 32 files under `root/.cache`.
+    Not all of them are the sweep's doing: `usr/sbin/mount.nfs` and
+    `usr/libexec/ssh-keysign` are `4711 root/root` in the published listing --
+    readable by their owner only -- so no non-root reader ever got them, and
+    every unprivileged pack of this tree shipped those placeholders.  Reproduced
+    rather than asserted: over two `0000` members, unprivileged `mksquashfs`
+    exits 0 with 2 such lines on **stderr** (counting only stdout passes on a
+    hollow archive) and `unsquashfs -cat` returns nothing for either, while the
+    same pack inside `unshare -Umr` carries the content.  A failed build is
+    recoverable; an image that boots with 0-byte host keys looks fine.
+  - **Both stages now pack and write as root, and hand every product back.**
+    `$SUDO mksquashfs` in both, `$SUDO xorriso -as mkisofs` at every call site
+    (the arm64 and x86_64 invocations of `final/14`, all three `BOOT_MODE` arms
+    of `final/15`), then `hand_back` on the squashfs and on the ISO, because the
+    post-pack `unsquashfs` gates, the `xorriso -indev` read-back, the workflow's
+    `test -s`, the GPG step and `upload-artifact` all run as another user.  The
+    `$LFS` directory is chowned back between the pack gates and the ISO write --
+    the archive already carries the owners the sweep set, and `builder.py` still
+    drops `build_info.json` and `sbom.spdx.json` into `output_dir`
+    (`builder.py:2457`, `builder.py:3461`) after the stage returns.  Packing as
+    root is also what records those owners in the image instead of the build uid.
+  - **The handback cannot become a new way to lose an image.**  Both files run
+    under `set -e`, so `hand_back` returns immediately for a build that was
+    already privileged, the `chown` warns instead of failing, the `chmod` ends in
+    `|| true`, and the `$LFS` handback warns too.  Losing a handback costs a
+    warning; an aborting helper would have cost the ISO.
+  - Guardrails: `TestCachedPrefixBootReadinessGuardrails` 17 -> 21 tests.  The
+    four new cases pin the `$SUDO` prefix on the pack and on *every* `xorriso -as
+    mkisofs`, the order reset -> pack -> `$LFS` handback -> ISO write, the
+    handback's inability to abort, and they execute the two premises against the
+    real `mksquashfs` and `xorriso` on this host.  Two of the assertions were
+    wrong before they ever ran and are worth recording: `hand_back "INSTALLER_ISO"`
+    lacked its `$`, and `_pack_call` slices from the `mksquashfs` anchor, so
+    asking its result to `startswith('$SUDO mksquashfs')` would have been vacuous
+    -- the privilege check now scans the call's own line.
+
+- **The base prefix cache is an optimisation again: the nightly neither waits for
+  it nor dispatches the workflow that produces it**
+  (`.github/workflows/looking-glass.yml`, `tests/test_release_workflow.py`,
+  `AGENTS.md`)
+
+  The behaviour this job owes, stated as three clauses: use the cache when it is
+  there; when it is not, continue and download every source fresh; and never
+  launch the cache workflow from a build.  The `ensure-base-cache` job (126
+  lines, added with the handshake) broke the third clause outright.  The job is
+  deleted and `build-profiles` goes back to `needs: check_changes` -- 29 lines
+  added, 129 removed.
+
+  - **It dispatched the producer, measured.**  Run 46174209722 started at
+    2026-11-28 18:08:26Z, its `ensure-base-cache` job at 18:08:40Z, and
+    `build-base-cache.yml` run 46174241093 was created by `workflow_dispatch`
+    eight seconds later, at 18:08:48Z -- 22 s into the nightly.  The job also
+    held `permissions: actions: write` for exactly that call; the workflow now
+    grants `contents` only.
+  - **It was not, however, what cost the last two ISOs, and this entry says so.**
+    The handshake finished in 17 s on 2026-11-29 (03:16:05Z -> 03:16:22Z) and in
+    8 s on 2026-11-28 (22:29:43Z -> 22:29:51Z), both success, and both runs
+    restored the prefix (`Base prefix cache hit: true`); the image loss was the
+    exit 32 above.  The job is removed because of what it was designed to do --
+    poll for up to `DEADLINE_MIN: 270` minutes and keep `build-profiles` behind
+    it with `needs: [check_changes, ensure-base-cache]`.  An 8-second wait is an
+    hour-and-a-half wait on the day the producer has not published, and a leg
+    that spends its budget waiting for a cache is a run that publishes nothing:
+    that is nightly #102, whose legs rebuilt 2h38m of cached stages after the
+    handshake gave up and whose sysvinit leg was killed at its 5h30m budget.
+  - **A miss is now survivable on every branch of the restore step.**  The key
+    line ends `... | sha256sum | cut -c1-12) || BASE_KEY=""`: the runner
+    evaluates a `run:` block as `bash -e {0}`, so a `git` that fails there used to
+    abort the step and cost the ISO before any miss could even be reported, and an
+    empty key simply names a prefix that cannot exist.  The three miss paths log
+    `No base cache published for ... - building from scratch`, `Base cache
+    checksum mismatch - building from scratch` and `Base cache extraction failed -
+    building from scratch`; `hit=${HIT}` is written unconditionally; `RESUME_ARGS`
+    is set only when `steps.base_cache.outputs.hit == 'true'`, so a miss runs the
+    whole stage list from `host-check` and downloads its sources with
+    `--download-timeout 600 --download-retries 5`; `Recreate disk image after
+    cache restore` is gated on the same output; and the package cache step keeps
+    `continue-on-error: true` with `No cached packages found, will download during
+    build`.  The `echo "ensure-base-cache status: ..."` line went with the job.
+  - **The producer is untouched.**  `build-base-cache.yml` keeps its own
+    `cron: 0 23 * * *` -- the API reports its scheduled runs created
+    23:06:48Z to 23:07:25Z -- and this workflow keeps `cron: 0 3 * * *` (runs
+    created 03:15:52Z and 03:18:19Z), four hours apart, so the nightly normally
+    finds the prefix the same schedule published.
+  - **The budget followed the policy: 330 -> 360.**  With no handshake waiting a
+    miss out, the miss path has to fit the job.  A HIT leg measures 1h42m on this
+    very job (03:16:25Z -> 04:58:24Z and 22:29:53Z -> 00:12:41Z); a MISS adds the
+    2h38m prefix rebuild #102 logged.  360 is the largest value the platform
+    accepts for a hosted job -- `nightly.yml:52` records what happened when it
+    asked for 480 (the platform killed the job at its own cap and the run never
+    reached the log upload) and `build.yml:39` carries the same 360 -- and the
+    residual risk is stated in the workflow rather than hidden: #102's miss leg
+    overran 330 by an amount the API no longer reports, so 360 buys headroom, not
+    a proof.
+  - Guardrails: `TestLg3dBaseCacheHandshake` (11 cases, which existed to pin the
+    handshake) is replaced by `TestLg3dCacheIsOptional` (15).  Two of them
+    execute the committed restore step under `bash -e` with stubbed `gh`, `sudo`
+    and `git` on `PATH` and require it to exit 0, write `hit=false` and leave the
+    build tree uncreated -- for a prefix that is absent and for one whose
+    checksum fails -- and another drives the key computation with a `git` that
+    returns non-zero.  The rest pin the absence of `ensure-base-cache`,
+    `gh workflow run`, `gh run list` and `actions: write` in the code (comments
+    stripped, so the explanation of the dead form cannot trip its own assertion),
+    the `needs: check_changes` edge, the 360, the three miss logs, and that the
+    three remaining copies of the key list still agree -- `looking-glass.yml` now
+    holds exactly one `git ls-tree -r HEAD`.
+  - Verified locally: full suite 1214 passed and 22 skipped in 37s, `builder.py`
+    at 100% coverage (it was not touched).  `flake8 --max-line-length=127`
+    reports nothing new -- `test_release_workflow.py` is clean after the E128 and
+    the W391-at-EOF this rewrite had introduced were fixed, and the seven findings
+    in `test_acceptance_shell.py` are the same seven its HEAD copy reports.
+    `bash -n` clean on both packing stages; `shfmt -s -i 4` v3.14.1 flags only
+    the four pre-existing `<<'LDMINIT'; then` hunks that the CI's pinned v3.12.0
+    accepts, so nothing was reformatted to please a version the pipeline does not
+    run; `looking-glass.yml` parses as YAML with jobs `check_changes`,
+    `build-profiles`, `create-release`, `needs: check_changes`,
+    `timeout-minutes: 360` and no `actions: write` anywhere in it.  `shellcheck`
+    is not installed on this host; the workflow's own
+    `python3 lfs_check.py --shellcheck` step, which runs before the build, is what
+    covers it.
+
 - **The 20261125 lg3d image had a display manager that could not start, an
   account that could not log in, and 1094 files owned by a user who does not
   exist** (`final/15-create-live-system.sh`, `final/14-create-installer.sh`,

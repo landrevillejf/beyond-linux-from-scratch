@@ -235,7 +235,7 @@ requires so the composited 2D desktop and the X11 WM/compositor share one
 JVM; `--iso` must stay paired with `-x` or the feature silently disables.
 The stage runs on the
 JDK the `java-dev` stage installs, so it must stay ordered after it. The
-profile pins `init_system: systemd`, but `.github/workflows/lg3d.yml` now
+profile pins `init_system: systemd`, but `.github/workflows/looking-glass.yml` now
 overrides it with `--init sysvinit` and builds that single leg, passing
 `--boot bios` so the deliverable ISO is BIOS-only (isolinux + isohybrid MBR,
 no EFI entry); the UEFI smoke test and the hybrid-structure check stay in the
@@ -391,7 +391,7 @@ All workflows live in `.github/workflows/`. Key pipelines:
 | `xfce-live-boot-iso.yml` | manual/tag | Full live ISO release pipeline |
 | `release.yml` | tag push | Tagged release build pipeline |
 | `nightly.yml` | schedule | Matrix nightly profile builds |
-| `lg3d.yml` | schedule/manual | Project Looking Glass nightly: the single `lg3d` sysvinit leg (x86_64) building a BIOS-only ISO via `--boot bios`, preceded by an `ensure-base-cache` handshake that waits for the base prefix the leg is about to restore, published to its own `lg3d-nightly-<date>` release |
+| `looking-glass.yml` | schedule/manual | Project Looking Glass nightly (renamed from `lg3d.yml`): the single `lg3d` sysvinit leg (x86_64) building a BIOS-only ISO via `--boot bios`, published to its own `lg3d-nightly-<date>` release. It restores the base prefix cache when that key is already published and otherwise builds from scratch; it never waits for, and never dispatches, the producer |
 | `cross-compile.yml` | push/PR | ARM64 cross-compile verification |
 
 Every build job that writes under `/tmp/lfs-build`, `/tmp/lfs-sources` or
@@ -405,34 +405,45 @@ must add the same step right after checkout, and must clear a scratch dir's
 *contents* (`rm -rf /tmp/lfs-build/* /tmp/lfs-build/.[!.]*`), never the bind
 mountpoint itself (which `rm -rf` cannot remove).
 
-**The base prefix cache is handed over, not raced.** `lg3d.yml` restores the
-rootfs prefix `build-base-cache.yml` publishes and resumes at `build-kernel`;
-both compute the key as `git ls-tree -r HEAD -- <the prefix inputs> | sha256sum
-| cut -c1-12`, and `config/` is hashed as a whole directory, so any kernel or
-build-config edit rotates the key. Nightly #102 lost that handshake (clock
-times below are local, America/New_York; the GitHub API and cron table speak
-UTC, five hours ahead in EST): the
-producer ran 20:39-00:50 while the restore looked for its key at 22:06, both
-legs took the non-fatal miss and rebuilt 2h38m of cached stages, and the
-sysvinit leg died at its 5h30m budget with no ISO. The `ensure-base-cache` job
-now runs before `build-profiles`: it computes the same key from the same tree
-(both check out `ref: main`), and if `base-cache-latest` does not carry the two
-prefixes it waits out a producer already in flight, and only dispatches one
-when none is running. The in-flight query must not be branch-scoped: both the
-handshake and the producer's build job hash the tree at `ref: main`, so a
-producer dispatched on any ref publishes the key this job restores -- the
-branch filter was measured dispatching a second producer for one identical
-prefix (runs 42367071203 and 42368745013, concurrent because
-`build-base-cache.yml` groups concurrency per workflow plus ref). The dispatch
-keeps the event ref, because the producer reads its key list from its own
-workflow file. The wait is capped at `DEADLINE_MIN`
-(270 min, measured from the 164-min worst publish gap). It can only ever be as
-slow as the old race, never as destructive: the step runs `set +e` (the runner
-evaluates `run:` blocks as `bash -e {0}`), has no `exit 1`, ends every path in
-`exit 0`, and `build-profiles` keeps `!cancelled() && !failure()`. Any new
-consumer of the base cache must reuse that key list verbatim --
-`tests/test_release_workflow.py::TestLg3dBaseCacheHandshake` fails if the four
-committed copies drift apart.
+**The base prefix cache is an optimisation, never a dependency.**
+`looking-glass.yml` restores the rootfs prefix `build-base-cache.yml` publishes
+and resumes at `build-kernel`; both compute the key as `git ls-tree -r HEAD --
+<the prefix inputs> | sha256sum | cut -c1-12`, and `config/` is hashed as a whole
+directory, so any kernel or build-config edit rotates the key. When that key is
+not on `base-cache-latest`, the leg builds from scratch and downloads every
+source itself - that is the whole policy, and it is what the workflow must keep
+doing. Nightly #102 shows what the alternative costs (clock times local,
+America/New_York; the GitHub API and cron table speak UTC, five hours ahead in
+EST): the producer ran 20:39-00:50 while the restore looked for its key at
+22:06, both legs took the non-fatal miss and rebuilt 2h38m of cached stages, and
+the sysvinit leg died at its 5h30m budget with no ISO. An `ensure-base-cache`
+handshake job was written against that race - it computed the same key, polled
+for the assets, waited out an in-flight producer and dispatched one when none was
+running - and it was removed again: a release pipeline must not start another
+pipeline and then spend its budget waiting for it. Measured on run
+`46174209722`, `build-base-cache.yml` took a `workflow_dispatch` 22 seconds after
+that lg3d run started, and the branch-scoped in-flight query was separately
+measured dispatching a second producer for one identical prefix (runs
+42367071203 and 42368745013, concurrent because `build-base-cache.yml` groups
+concurrency per workflow plus ref).
+
+What replaces it: the restore step is miss-tolerant by construction, and the
+budget is sized for the miss. `BASE_KEY` falls back to empty rather than
+aborting the step (`bash -e` runs every `run:` block, so a bare failing command
+substitution would kill the leg before it could say anything), a missing asset,
+a bad digest and a failed extraction each print their own
+"building from scratch" line and still write `hit=false`, the build step only
+sets `--resume-from` when it reads that `hit=true`, and `timeout-minutes` moved
+to 360 - GitHub's hard cap - because a HIT leg measures 1h42m and a MISS adds
+the 2h38m prefix rebuild. The producer keeps its own schedule (`build-base-cache.yml`
+cron `0 23 * * *`, four hours before this workflow's `0 3 * * *`, both UTC), and
+the package cache follows the same rule
+(`No cached packages found, will download during build`).
+Any new consumer of the base cache must reuse that key list verbatim --
+`tests/test_release_workflow.py::TestLg3dCacheIsOptional` fails if the three
+committed copies drift apart, executes the committed restore step under `bash -e`
+against a stubbed `gh` for the miss and the corrupt-digest paths, and pins the
+absence of the handshake job, of `gh workflow run` and of `actions: write`.
 
 ---
 
@@ -475,7 +486,7 @@ committed copies drift apart.
 16. If the project structure, stage order, or core configuration schema changes, update this AGENTS.md file to reflect the new reality.
 17. When the LFS/BLFS books are updated upstream, do not automatically bump the version. Check the changelog for patches that affect our build scripts, and create a feature branch to test the new version against our profiles before updating the VERSION file
 18. When attributing the commits and p/r, use a standard git ‘Signed-off-by:’ trailer with the repo committer identity instead of agent attribution, create feature branch, and wait for approval before merging.
-19. Never burn a long build workflow on a branch to "prove" a change — dispatching `lg3d.yml` (or any multi-hour build) from a feature branch spends ~5 h of runner time on a test, and the same work then has to be spent again on `main` after the merge. Prove CI behaviour locally (deterministic harness, simulated clock, `bash -e` as the runner does), and let the real evidence come from the run that happens on `main` after the change is merged. `build-base-cache.yml` dispatches are the exception only when a fresh key must land for tonight's build.
+19. Never burn a long build workflow on a branch to "prove" a change — dispatching `looking-glass.yml` (or any multi-hour build) from a feature branch spends ~5 h of runner time on a test, and the same work then has to be spent again on `main` after the merge. Prove CI behaviour locally (deterministic harness, simulated clock, `bash -e` as the runner does), and let the real evidence come from the run that happens on `main` after the change is merged. `build-base-cache.yml` dispatches are the exception only when a fresh key must land for tonight's build.
 20. All times quoted to the maintainer or written in this repository are local (America/New_York). The GitHub API answers in UTC; convert (EST is UTC-5, EDT UTC-4) before reporting a timestamp, and never present a UTC time as if it were local.
 
 ### Build process policies
@@ -566,6 +577,28 @@ blocks:
   in them), restores the homes read back from the image's own `/etc/passwd`, and
   re-applies the setuid bits the packages install that way.  It is keyed on
   `BUILD_UID != 0`, so a privileged build walks and changes nothing.
+- *The pack and the ISO write follow the tree.*  That sweep also chowns `$LFS`
+  itself (`find "$LFS"` matches its starting point), so once it has run neither
+  the packer nor the image writer can act as the build user.  Both halves are
+  measured in the 20261129 `installer.log` of one stage: `mksquashfs` logged 71
+  lines of `Failed to read file X, creating empty file` and still reported
+  `Number of files 107796` -- an unprivileged pack does not fail on an
+  unreadable member, it writes a 0-byte placeholder and exits 0, which is how a
+  rootfs ships hollow (the 71 include `etc/ssh/ssh_host_rsa_key`,
+  `etc/crypttab`, `usr/sbin/mount.nfs`, `usr/libexec/ssh-keysign` and
+  `var/log/btmp`) -- and that same log ends with `libburn : SORRY : Failed to
+  open device (a pseudo-drive) : Permission denied`, which `build.log:901`
+  reports as `Stage failed: installer (exit code: 32)`.  Both stages therefore
+  run `mksquashfs` and
+  `xorriso -as mkisofs` through `$SUDO`, hand every product back (`hand_back`:
+  chown to `BUILD_UID:BUILD_GID` plus `chmod a+r`, tolerant by design), and hand
+  the `$LFS` directory back once the archive is written, so `builder.py` can
+  still drop `build_info.json` and `sbom.spdx.json` there and `upload-artifact`
+  can still read the image.  The two premises are executed, not asserted:
+  `TestCachedPrefixBootReadinessGuardrails`
+  packs a `0000` file and requires the hollow archive, and writes an ISO into a
+  `0555` parent and requires exit 32 with that exact message, then requires the
+  same command to succeed once the directory is writable.
 - *Dangling PAM rules.*  Linux-PAM turns a dlopen failure inside a `required` or
   `requisite` rule into `PAM_MODULE_UNKNOWN` and fails the whole stack, so a rule
   naming a module the image does not ship locks the user out of anything that
@@ -577,7 +610,7 @@ blocks:
   rather than `|`, because the pattern's own `([[:space:]]|$)` alternation closes
   a `|`-delimited command and sed then rewrites nothing while exiting 0.
 
-Nothing in either block may abort the stage: every write is guarded, every
+Nothing in these blocks may abort the stage: every write is guarded, every
 external command ends in `|| true` or a warning, and `TestCachedPrefixBootReadinessGuardrails`
 executes both shipped blocks over synthetic trees under `bash -e` and
 `set -euo pipefail` and requires them to reach the pack.  Fixing the workflow

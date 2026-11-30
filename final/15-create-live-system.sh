@@ -354,6 +354,20 @@ done
 # repair may cost the build an image it is otherwise able to produce.
 # ---------------------------------------------------------------------------
 BUILD_UID=$(id -u)
+BUILD_GID=$(id -g)
+
+# A tool run through $SUDO leaves its output root-owned, and everything that
+# reads it afterwards runs as another user: the unsquashfs gates below, the
+# xorriso -indev read-back, the workflow's `test -s` and upload-artifact.  Hand
+# each product back.  Tolerant by design - losing the handback costs a warning,
+# never an image - and a no-op when the stage already runs as root.
+hand_back() {
+    [ "$BUILD_UID" != "0" ] || return 0
+    $SUDO chown "$BUILD_UID:$BUILD_GID" "$@" 2>/dev/null ||
+        echo "[WARN] could not hand back $* to $BUILD_UID:$BUILD_GID"
+    $SUDO chmod a+r "$@" 2>/dev/null || true
+}
+
 if [ "$BUILD_UID" != "0" ]; then
     $SUDO find "$LFS" -xdev \
         \( -path "$LFS/logs" -o -path "$LFS/sources" -o -path "$LFS/tmp" \
@@ -562,7 +576,16 @@ echo "[INFO] Creating squashfs (compression: $COMPRESSION)..."
 # cgroup2 cannot be mounted without it.  "*.iso" is what keeps the
 # installer ISO final/14 wrote into $LFS – and this stage's own output on a
 # --resume-from live-system run – out of the image being built.
-mksquashfs "$LFS" "$SQUASHFS" \
+#
+# The pack runs as root, and that is not cosmetic: the ownership reset above
+# leaves the tree root-owned, and an unprivileged mksquashfs cannot read the
+# 0600/0750 members.  It does not fail - it logs "Failed to read file X,
+# creating empty file" and packs a 0-byte placeholder, which is how a rootfs
+# ships hollow: the 20261129 installer.log counts 71 of them among the 107796
+# files that run packed -- etc/ssh/ssh_host_rsa_key, etc/crypttab,
+# usr/sbin/mount.nfs, usr/libexec/ssh-keysign, var/log/btmp.  Root also records
+# the owners the reset just set.
+$SUDO mksquashfs "$LFS" "$SQUASHFS" \
     -comp "$COMPRESSION" -Xbcj x86 -b 1M \
     "${NODE_PSEUDO[@]}" \
     -wildcards \
@@ -571,6 +594,7 @@ mksquashfs "$LFS" "$SQUASHFS" \
     "tools/*" "packages/*" "lpm-repo/*" "sysroot/*" \
     "${NODE_EXCLUDE[@]}" \
     "*.iso" "*.iso.sig"
+hand_back "$SQUASHFS"
 
 # Prove the boot-critical paths landed in the image.  mksquashfs exits 0 no
 # matter what its wildcards pruned, and the smoke tests boot through paths
@@ -640,6 +664,15 @@ for packed in $(printf '%s\n' "$LIVE_TREE" |
     fi
 done
 echo "[INFO] Live rootfs boot paths verified in the squashfs"
+
+# The tree is packed, so $LFS no longer has to be root-owned for the archive's
+# sake; it still has to be a place the build user can write into, and where
+# builder.py drops build_info.json and sbom.spdx.json afterwards.  The contents
+# keep the owners the reset gave them - that is what went into the squashfs.
+if [ "$BUILD_UID" != "0" ]; then
+    $SUDO chown "$BUILD_UID:$BUILD_GID" "$LFS" 2>/dev/null ||
+        echo "[WARN] $LFS stays owned by root; the ISO write needs $SUDO"
+fi
 
 # Préparer l'arborescence ISO
 ISO_DIR="${SCRATCH_DIR}/iso-content"
@@ -800,7 +833,7 @@ fi
 case "$BOOT_MODE" in
 bios)
     echo "[INFO] Building BIOS-only ISO (isolinux + isohybrid MBR, no EFI)..."
-    xorriso -as mkisofs \
+    $SUDO xorriso -as mkisofs \
         -iso-level 4 \
         -r -V "LFS_LIVE" \
         -J -joliet-long \
@@ -812,7 +845,7 @@ bios)
     ;;
 uefi)
     echo "[INFO] Building UEFI-only ISO (GRUB EFI ESP, no isolinux)..."
-    xorriso -as mkisofs \
+    $SUDO xorriso -as mkisofs \
         -iso-level 4 \
         -r -V "LFS_LIVE" \
         -J -joliet-long \
@@ -822,7 +855,7 @@ uefi)
     ;;
 hybrid)
     echo "[INFO] Building hybrid BIOS+UEFI ISO..."
-    xorriso -as mkisofs \
+    $SUDO xorriso -as mkisofs \
         -iso-level 4 \
         -r -V "LFS_LIVE" \
         -J -joliet-long \
@@ -835,6 +868,10 @@ hybrid)
         -o "$ISO_OUT" "$ISO_DIR"
     ;;
 esac
+# $ISO_OUT lives in $LFS and was written by the packer above, so it may be
+# root-owned; the read-back gates, the looking-glass.yml `test -s`, the GPG step
+# and upload-artifact all run as another user.
+hand_back "$ISO_OUT"
 
 if [ "$BOOT_MODE" != "uefi" ]; then
     # Read the BIOS payload back out of the finished image.  xorriso exits 0

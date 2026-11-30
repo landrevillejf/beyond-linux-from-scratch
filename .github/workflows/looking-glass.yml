@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Vérifier les commits des dernières 24 heures
+      - name: Check changes
         id: check
         run: |
           if [ -n "$(git log --since='24 hours ago' --oneline)" ]; then
@@ -30,135 +30,39 @@ jobs:
             echo "has_changes=false" >> $GITHUB_OUTPUT
           fi
 
-  ensure-base-cache:
-    needs: check_changes
-    if: needs.check_changes.outputs.has_changes == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
-    permissions:
-      contents: read
-      actions: write
-    outputs:
-      status: ${{ steps.handshake.outputs.status }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          clean: true
-          fetch-depth: 0
-
-      - name: Wait for the base prefix cache for this commit
-        id: handshake
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
-          HEAD_SHA: ${{ github.sha }}
-          PRODUCER: build-base-cache.yml
-          DEADLINE_MIN: "270"
-          POLL_SEC: "120"
-        run: |
-          # The runner executes every run: block as `bash -e {0}' even when
-          # the script never says set -e (see TestBaseCacheRun7VerifyStep).
-          # This step only reports, so -e is turned OFF explicitly.
-          set +e
-          status=unknown
-          finish() {
-            echo "status=${status}" >> "$GITHUB_OUTPUT"
-            echo "base-cache handshake: ${status}"
-            exit 0
-          }
-          has_asset() {
-            # Exact string match against the asset list.  grep would let the
-            # dots in the name match any character.
-            gh release view base-cache-latest --repo "$REPO" --json assets \
-              --jq '.assets[].name' 2>/dev/null \
-              | awk -v want="$1" '$0 == want { found = 1 } END { exit !found }'
-          }
-          # Byte-for-byte the list the lg3d restore and the producer hash;
-          # drift here is a permanent silent miss.  TestLg3dBaseCacheHandshake
-          # pins all four copies equal.
-          BASE_TREE=$(git ls-tree -r HEAD -- host \
-            lfs/05a-build-lfs-basic.sh lfs/05b-build-lfs-system.sh \
-            lfs/06a-init-system.sh lfs/06b-service-management.sh \
-            lfs/07-configure-lfs.sh \
-            blfs/08-build-blfs-base.sh blfs/08a-build-blfs-libs.sh \
-            blfs/08b-build-xorg.sh blfs/08c-build-wayland.sh \
-            blfs/08d-build-display-manager.sh \
-            config packages/sources.list packages/custom-sources.list \
-            builder.py VERSION)
-          # Guard the blob list, not the digest: sha256sum of an empty stream
-          # is a valid 12-hex value, so `[ -z "$BASE_KEY" ]' can never fire.
-          if [ -z "$BASE_TREE" ]; then
-            echo "::warning::no base cache key; the restore below will miss"
-            echo "::warning::and build the prefix from scratch"
-            status=key-unavailable
-            finish
-          fi
-          BASE_KEY=$(printf '%s\n' "$BASE_TREE" | sha256sum | cut -c1-12)
-          echo "Base cache key for ${HEAD_SHA:0:7}: ${BASE_KEY}"
-          missing=()
-          for init in sysvinit; do
-            prefix="base-${init}-x86_64-${BASE_KEY}"
-            if has_asset "${prefix}.tar.zst.part-00"; then
-              echo "ready: ${prefix}"
-            else
-              echo "missing: ${prefix}"
-              missing+=("$prefix")
-            fi
-          done
-          if [ ${#missing[@]} -eq 0 ]; then
-            status=ready
-            finish
-          fi
-          deadline=$(( $(date +%s) + DEADLINE_MIN * 60 ))
-          dispatched=false
-          while :; do
-            still_missing=()
-            for prefix in "${missing[@]}"; do
-              has_asset "${prefix}.tar.zst.part-00" || still_missing+=("$prefix")
-            done
-            if [ ${#still_missing[@]} -eq 0 ]; then
-              echo "The producer published every prefix this run needs."
-              status=republished
-              finish
-            fi
-            in_flight=$(gh run list --workflow "$PRODUCER" \
-              --limit 10 --json databaseId,headBranch,headSha,status \
-              --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length' \
-              2>/dev/null || echo 0)
-            if [ "$in_flight" != "0" ]; then
-              echo "Producer run in flight (${in_flight}); waiting ${POLL_SEC}s"
-            elif [ "$dispatched" = false ]; then
-              echo "No producer in flight, ${#still_missing[@]} prefix(es) missing"
-              echo "Dispatching ${PRODUCER} on ${REF_NAME}"
-              if gh workflow run "$PRODUCER" --repo "$REPO" --ref "$REF_NAME"; then
-                dispatched=true
-              else
-                echo "::warning::dispatching ${PRODUCER} failed"
-                echo "::warning::the restore below will miss and build from scratch"
-                status=dispatch-failed
-                finish
-              fi
-            else
-              echo "Own dispatch ended, still missing: ${still_missing[*]}"
-              echo "Giving up: the legs below rebuild the prefix from scratch"
-              status=incomplete
-              finish
-            fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::warning::base prefix still absent after ${DEADLINE_MIN}m"
-              status=deadline
-              finish
-            fi
-            sleep "$POLL_SEC"
-          done
-
+  # The base prefix cache is an OPTIMISATION, never a dependency.
+  # build-profiles restores it when base-cache-latest already carries this
+  # commit's key, and on any other answer it builds from scratch and downloads
+  # every source itself.  There is deliberately no handshake job here: this
+  # workflow neither waits for the producer nor dispatches build-base-cache.yml
+  # (it holds no `actions: write` permission, so it could not).  An ISO that
+  # arrives two hours late because the prefix had to be rebuilt is a success,
+  # and a job that spends its budget waiting for a cache is a run that publishes
+  # nothing - which is what nightly #102 measured.  The producer keeps its own
+  # schedule in build-base-cache.yml, and a miss is reported in the step log.
   build-profiles:
-    needs: [check_changes, ensure-base-cache]
+    needs: check_changes
     if: needs.check_changes.outputs.has_changes == 'true' && !cancelled() && !failure()
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    # 360 is the maximum GitHub accepts for a hosted-runner job; there is no
+    # larger number to ask for.  nightly.yml:52 records what happens to a job
+    # that asks for more (it carried 480): the platform kills it at its own cap
+    # instead of the workflow killing it at timeout-minutes, and the run never
+    # reaches the log-upload step.  build.yml:39 carries the same 360.
+    #
+    # Measured on this job, timestamps as the API answers them (UTC): a cache
+    # HIT leg is 1h42m - runs 46219558886 (03:16:25Z -> 04:58:24Z) and
+    # 46196889661 (22:29:53Z -> 00:12:41Z), both logged `Base prefix cache hit:
+    # true' in the step output.  A MISS adds the prefix rebuild - 2h38m of
+    # cached stages, the figure nightly #102's log gives - so roughly 4h20m.
+    # The 330 this job used to carry left 70 min of slack on that path, and
+    # #102's sysvinit leg did not fit in it: it was killed at exactly that
+    # budget with no ISO.  Since a miss is now the normal fallback instead of
+    # something a handshake job waits out, the fallback gets the ceiling.
+    # Residual risk, stated rather than hidden: #102's miss leg overran 330 by
+    # an amount the API no longer reports, so 360 buys headroom, not a proof.
+    # The hit path, which is what the nightly normally takes, is 1h42m.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -306,7 +210,7 @@ jobs:
             sudo mkdir -p /tmp/lfs-build/build-release/sources
             sudo cp -v /tmp/lfs-sources/* /tmp/lfs-build/build-release/sources/ 2>/dev/null || true
             sudo chown -R lfs:lfs /tmp/lfs-build/build-release
-            echo "✅ Linked $(($(find /tmp/lfs-sources -type f | wc -l))) cached packages"
+            echo "Linked $(($(find /tmp/lfs-sources -type f | wc -l))) cached packages"
             # The copy above duplicates several GB of tarballs; the base
             # prefix restore that follows needs the room.  Clear the bind
             # mount's CONTENTS, not the /tmp/lfs-sources mountpoint itself.
@@ -350,7 +254,7 @@ jobs:
       - name: Ensure fresh kernel
         run: |
           sudo rm -f /tmp/lfs-build/build-release/sources/linux-*.tar.xz
-          echo "🗑️ Removed cached kernel to force fresh download for all architectures"
+          echo "Removed cached kernel to force fresh download for all architectures"
 
       - name: Enable UEFI support for lg3d profile
         if: matrix.boot != 'bios'
@@ -387,6 +291,10 @@ jobs:
         run: |
           INIT="${{ matrix.init }}"
           ARCH="${{ matrix.arch }}"
+          # `|| BASE_KEY=""' and not a bare substitution: the runner executes
+          # this block as `bash -e {0}', so a failing git here would abort the
+          # step and cost the ISO.  An empty key names a prefix that cannot
+          # exist, which falls through to the miss path below.
           BASE_KEY=$(git ls-tree -r HEAD -- host \
             lfs/05a-build-lfs-basic.sh lfs/05b-build-lfs-system.sh \
             lfs/06a-init-system.sh lfs/06b-service-management.sh \
@@ -395,14 +303,13 @@ jobs:
             blfs/08b-build-xorg.sh blfs/08c-build-wayland.sh \
             blfs/08d-build-display-manager.sh \
             config packages/sources.list packages/custom-sources.list \
-            builder.py VERSION | sha256sum | cut -c1-12)
+            builder.py VERSION | sha256sum | cut -c1-12) || BASE_KEY=""
           PREFIX="base-${INIT}-${ARCH}-${BASE_KEY}"
           HIT=false
           mkdir -p /tmp/base-cache
           sudo chown "$(id -u):$(id -g)" /tmp/base-cache
           cd /tmp/base-cache
           echo "Looking for ${PREFIX} in base-cache-latest"
-          echo "ensure-base-cache status: ${{ needs.ensure-base-cache.outputs.status }}"
           if gh release download base-cache-latest \
             --repo ${{ github.repository }} \
             --pattern "${PREFIX}.tar.zst.part-*" \
@@ -504,7 +411,7 @@ jobs:
         run: |
           cd /tmp/lfs-build
           CACHE_STATUS="${{ steps.check_cache.outputs.hit }}"
-          echo "📦 Package cache status: $CACHE_STATUS"
+          echo "Package cache status: $CACHE_STATUS"
 
           if [[ "${{ matrix.arch }}" == "aarch64" ]]; then
             PROFILE="arm64"
